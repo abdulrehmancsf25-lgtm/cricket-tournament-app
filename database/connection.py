@@ -16,10 +16,19 @@ DB_CONFIG = {
     "password": os.getenv("CRICKET_DB_PASSWORD"),
     "database": os.getenv("CRICKET_DB_NAME", "CricketTournament"),
     "connection_timeout": int(os.getenv("CRICKET_DB_TIMEOUT", "10")),
+    "read_timeout": int(os.getenv("CRICKET_DB_READ_TIMEOUT", "30")),
+    "write_timeout": int(os.getenv("CRICKET_DB_WRITE_TIMEOUT", "30")),
 }
 
 
-if os.path.exists(_SSL_CA_PATH):
+_ssl_mode = (os.getenv("CRICKET_DB_SSL", "") or "").strip().lower()
+_db_host = (DB_CONFIG.get("host") or "").strip().lower()
+_use_rds_ssl = (
+    os.path.exists(_SSL_CA_PATH)
+    and _ssl_mode not in ("0", "false", "no", "off", "disable")
+    and (_ssl_mode in ("1", "true", "yes", "on", "require") or _db_host not in ("", "localhost", "127.0.0.1"))
+)
+if _use_rds_ssl:
     DB_CONFIG["ssl_ca"] = _SSL_CA_PATH
     DB_CONFIG["ssl_verify_cert"] = True
 
@@ -45,6 +54,9 @@ def get_connection(bypass_backoff=False):
             "mysql-connector-python is not installed. "
             "Install it with: pip install mysql-connector-python"
         ) from exc
+
+    if not (DB_CONFIG.get("host") or "").strip():
+        raise ConnectionError("CRICKET_DB_HOST is not configured in .env or environment variables.")
 
     now = time.monotonic()
     if not bypass_backoff and _LAST_CONNECT_ERR_TS and (now - _LAST_CONNECT_ERR_TS) < _OFFLINE_BACKOFF_SEC:
