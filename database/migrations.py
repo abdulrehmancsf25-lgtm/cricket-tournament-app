@@ -11,14 +11,59 @@ Or invoked automatically once per process via ``ensure_migrations_applied()``.
 """
 
 import threading
+import time
 
 from database.connection import get_connection
 
 _MIGRATION_LOCK = threading.Lock()
 _MIGRATIONS_APPLIED = False
+_LAST_MIGRATION_FAIL_TS = 0.0
+_MIGRATION_RETRY_COOLDOWN_SEC = 60.0
+_SCHEMA_VERSION = "2026.12.17.1"
 
 
-def _column_exists(cursor, table_name, column_name):
+def _load_schema_cache(cursor):
+    """Load existing database metadata in 5 bulk queries to avoid ~55 round-trips."""
+    cursor.execute("SELECT LOWER(TABLE_NAME) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()")
+    tables = {row[0] for row in cursor.fetchall()}
+
+    cursor.execute(
+        "SELECT LOWER(TABLE_NAME), LOWER(COLUMN_NAME) FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE()"
+    )
+    columns = {(row[0], row[1]) for row in cursor.fetchall()}
+
+    cursor.execute(
+        "SELECT LOWER(TABLE_NAME), LOWER(INDEX_NAME) FROM INFORMATION_SCHEMA.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE()"
+    )
+    indexes = {(row[0], row[1]) for row in cursor.fetchall()}
+
+    cursor.execute(
+        "SELECT LOWER(TABLE_NAME), LOWER(CONSTRAINT_NAME) FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS "
+        "WHERE TABLE_SCHEMA = DATABASE()"
+    )
+    constraints = {(row[0], row[1]) for row in cursor.fetchall()}
+
+    cursor.execute(
+        "SELECT LOWER(TABLE_NAME), LOWER(CONSTRAINT_NAME), DELETE_RULE "
+        "FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS "
+        "WHERE CONSTRAINT_SCHEMA = DATABASE()"
+    )
+    fk_rules = {(row[0], row[1]): row[2] for row in cursor.fetchall()}
+
+    return {
+        "tables": tables,
+        "columns": columns,
+        "indexes": indexes,
+        "constraints": constraints,
+        "fk_rules": fk_rules,
+    }
+
+
+def _column_exists(cursor, table_name, column_name, cache=None):
+    if cache is not None:
+        return (table_name.lower(), column_name.lower()) in cache["columns"]
     cursor.execute(
         "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(%s) "
@@ -28,7 +73,9 @@ def _column_exists(cursor, table_name, column_name):
     return cursor.fetchone()[0] > 0
 
 
-def _table_exists(cursor, table_name):
+def _table_exists(cursor, table_name, cache=None):
+    if cache is not None:
+        return table_name.lower() in cache["tables"]
     cursor.execute(
         "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
         "WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(%s)",
@@ -37,7 +84,9 @@ def _table_exists(cursor, table_name):
     return cursor.fetchone()[0] > 0
 
 
-def _index_exists(cursor, table_name, index_name):
+def _index_exists(cursor, table_name, index_name, cache=None):
+    if cache is not None:
+        return (table_name.lower(), index_name.lower()) in cache["indexes"]
     cursor.execute(
         "SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS "
         "WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(%s) "
@@ -47,7 +96,9 @@ def _index_exists(cursor, table_name, index_name):
     return cursor.fetchone()[0] > 0
 
 
-def _constraint_exists(cursor, table_name, constraint_name):
+def _constraint_exists(cursor, table_name, constraint_name, cache=None):
+    if cache is not None:
+        return (table_name.lower(), constraint_name.lower()) in cache["constraints"]
     cursor.execute(
         "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS "
         "WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(%s) "
@@ -57,7 +108,9 @@ def _constraint_exists(cursor, table_name, constraint_name):
     return cursor.fetchone()[0] > 0
 
 
-def _fk_delete_rule(cursor, table_name, constraint_name):
+def _fk_delete_rule(cursor, table_name, constraint_name, cache=None):
+    if cache is not None:
+        return cache["fk_rules"].get((table_name.lower(), constraint_name.lower()))
     cursor.execute(
         "SELECT DELETE_RULE FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS "
         "WHERE CONSTRAINT_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(%s) "
@@ -68,9 +121,11 @@ def _fk_delete_rule(cursor, table_name, constraint_name):
     return row[0] if row else None
 
 
-def _add_column_if_missing(cursor, table_name, column_name, ddl):
-    if not _column_exists(cursor, table_name, column_name):
+def _add_column_if_missing(cursor, table_name, column_name, ddl, cache=None):
+    if not _column_exists(cursor, table_name, column_name, cache=cache):
         cursor.execute("ALTER TABLE `{}` ADD COLUMN `{}` {}".format(table_name, column_name, ddl))
+        if cache is not None:
+            cache["columns"].add((table_name.lower(), column_name.lower()))
         return True
     return False
 
@@ -79,9 +134,9 @@ def _drop_trigger_if_exists(cursor, trigger_name):
     cursor.execute("DROP TRIGGER IF EXISTS `{}`".format(trigger_name))
 
 
-def _ensure_fk_restrict(cursor, table_name, constraint_name, col_name, ref_table, ref_col, changes):
+def _ensure_fk_restrict(cursor, table_name, constraint_name, col_name, ref_table, ref_col, changes, cache=None):
     """Convert historical-erasing ON DELETE CASCADE foreign keys to ON DELETE RESTRICT safely (Item 43)."""
-    rule = _fk_delete_rule(cursor, table_name, constraint_name)
+    rule = _fk_delete_rule(cursor, table_name, constraint_name, cache=cache)
     if rule == "CASCADE":
         cursor.execute("ALTER TABLE `{}` DROP FOREIGN KEY `{}`".format(table_name, constraint_name))
         cursor.execute(
@@ -90,6 +145,8 @@ def _ensure_fk_restrict(cursor, table_name, constraint_name, col_name, ref_table
                 table_name, constraint_name, col_name, ref_table, ref_col
             )
         )
+        if cache is not None:
+            cache["fk_rules"][(table_name.lower(), constraint_name.lower())] = "RESTRICT"
         changes.append("{}.{}=RESTRICT".format(table_name, constraint_name))
 
 
@@ -114,38 +171,66 @@ def record_audit_event(cursor, entity_type, entity_id, action, actor_user_id=Non
 
 def ensure_migrations_applied():
     """Ensure additive schema migrations have been applied once in this Python process."""
-    global _MIGRATIONS_APPLIED
+    global _MIGRATIONS_APPLIED, _LAST_MIGRATION_FAIL_TS
+    import os
+
     if _MIGRATIONS_APPLIED:
         return True
+    if (os.getenv("CRICKET_SKIP_STARTUP_MIGRATIONS", "") or "").strip().lower() in ("1", "true", "yes"):
+        _MIGRATIONS_APPLIED = True
+        return True
+
     with _MIGRATION_LOCK:
         if _MIGRATIONS_APPLIED:
             return True
+        now = time.monotonic()
+        if _LAST_MIGRATION_FAIL_TS and (now - _LAST_MIGRATION_FAIL_TS) < _MIGRATION_RETRY_COOLDOWN_SEC:
+            return False
         try:
-            apply_migrations(verbose=False)
+            apply_migrations(verbose=False, force=False)
             _MIGRATIONS_APPLIED = True
+            _LAST_MIGRATION_FAIL_TS = 0.0
             return True
         except Exception:
+            _LAST_MIGRATION_FAIL_TS = time.monotonic()
             return False
 
 
-def apply_migrations(verbose=False):
+def _is_schema_current(cursor):
+    """Return True if SchemaMeta already records the current _SCHEMA_VERSION."""
+    try:
+        cursor.execute("SELECT meta_value FROM SchemaMeta WHERE meta_key = 'migration_version' LIMIT 1")
+        row = cursor.fetchone()
+        return bool(row and row[0] == _SCHEMA_VERSION)
+    except Exception:
+        return False
+
+
+def apply_migrations(verbose=False, force=True):
     """Apply all non-destructive additive migrations to the live MySQL DB."""
     global _MIGRATIONS_APPLIED
     conn = get_connection(bypass_backoff=True)
     cursor = conn.cursor()
-    cursor.execute("SET SESSION lock_wait_timeout = 3")
     changes = []
 
     try:
+        if not force and _is_schema_current(cursor):
+            _MIGRATIONS_APPLIED = True
+            return changes
+
+        cursor.execute("SET SESSION lock_wait_timeout = 3")
+        cache = _load_schema_cache(cursor)
+
         # ------------------------------------------------------------------
         # 1. Matches metadata & soft-archive flag (Items 17, 19, 43)
         # ------------------------------------------------------------------
-        if _add_column_if_missing(cursor, "Matches", "match_no", "VARCHAR(40) NULL AFTER stage"):
+        if _add_column_if_missing(cursor, "Matches", "match_no", "VARCHAR(40) NULL AFTER stage", cache=cache):
             changes.append("Matches.match_no")
         if _add_column_if_missing(
             cursor, "Matches", "result_type",
             "ENUM('yet_to_play','runs','wickets','tie','draw','no_result','abandoned','super_over') "
             "NOT NULL DEFAULT 'yet_to_play' AFTER status",
+            cache=cache,
         ):
             changes.append("Matches.result_type")
             cursor.execute(
@@ -160,18 +245,18 @@ def apply_migrations(verbose=False):
                 "WHEN status = 'completed' THEN 'no_result' "
                 "ELSE 'yet_to_play' END"
             )
-        if _add_column_if_missing(cursor, "Matches", "notes", "VARCHAR(500) NULL AFTER result_summary"):
+        if _add_column_if_missing(cursor, "Matches", "notes", "VARCHAR(500) NULL AFTER result_summary", cache=cache):
             changes.append("Matches.notes")
-        _add_column_if_missing(cursor, "Matches", "is_archived", "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_super_over")
+        _add_column_if_missing(cursor, "Matches", "is_archived", "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_super_over", cache=cache)
 
         # ------------------------------------------------------------------
         # 2. Lineups leadership & match role (Item 20)
         # ------------------------------------------------------------------
-        if _add_column_if_missing(cursor, "Lineups", "role_in_xi", "VARCHAR(40) NULL AFTER batting_order"):
+        if _add_column_if_missing(cursor, "Lineups", "role_in_xi", "VARCHAR(40) NULL AFTER batting_order", cache=cache):
             changes.append("Lineups.role_in_xi")
-        if _add_column_if_missing(cursor, "Lineups", "is_captain", "BOOLEAN NOT NULL DEFAULT FALSE AFTER role_in_xi"):
+        if _add_column_if_missing(cursor, "Lineups", "is_captain", "BOOLEAN NOT NULL DEFAULT FALSE AFTER role_in_xi", cache=cache):
             changes.append("Lineups.is_captain")
-        if _add_column_if_missing(cursor, "Lineups", "is_wicket_keeper", "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_captain"):
+        if _add_column_if_missing(cursor, "Lineups", "is_wicket_keeper", "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_captain", cache=cache):
             changes.append("Lineups.is_wicket_keeper")
 
         # ------------------------------------------------------------------
@@ -180,6 +265,7 @@ def apply_migrations(verbose=False):
         if _add_column_if_missing(
             cursor, "Innings", "scoring_mode",
             "ENUM('live','manual') NOT NULL DEFAULT 'live' AFTER status",
+            cache=cache,
         ):
             changes.append("Innings.scoring_mode")
             cursor.execute(
@@ -201,23 +287,26 @@ def apply_migrations(verbose=False):
         if _add_column_if_missing(
             cursor, "Deliveries", "secondary_extras_type",
             "ENUM('none','bye','leg_bye','penalty') NOT NULL DEFAULT 'none' AFTER extras_runs",
+            cache=cache,
         ):
             changes.append("Deliveries.secondary_extras_type")
         if _add_column_if_missing(
             cursor, "Deliveries", "secondary_extras_runs",
             "TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER secondary_extras_type",
+            cache=cache,
         ):
             changes.append("Deliveries.secondary_extras_runs")
         if _add_column_if_missing(
             cursor, "Deliveries", "is_free_hit",
             "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_boundary",
+            cache=cache,
         ):
             changes.append("Deliveries.is_free_hit")
 
         # ------------------------------------------------------------------
         # 5. Penalties team, status, suspension, currency, run_penalty_innings (Items 23 & 41)
         # ------------------------------------------------------------------
-        if _add_column_if_missing(cursor, "Penalties", "team_id", "INT UNSIGNED NULL AFTER player_id"):
+        if _add_column_if_missing(cursor, "Penalties", "team_id", "INT UNSIGNED NULL AFTER player_id", cache=cache):
             changes.append("Penalties.team_id")
             cursor.execute(
                 "UPDATE Penalties p "
@@ -227,26 +316,27 @@ def apply_migrations(verbose=False):
         if _add_column_if_missing(
             cursor, "Penalties", "status",
             "ENUM('pending','served','appealed','waived') NOT NULL DEFAULT 'pending' AFTER penalty_date",
+            cache=cache,
         ):
             changes.append("Penalties.status")
-        if _add_column_if_missing(cursor, "Penalties", "suspension_matches", "TINYINT UNSIGNED NULL AFTER runs_penalized"):
+        if _add_column_if_missing(cursor, "Penalties", "suspension_matches", "TINYINT UNSIGNED NULL AFTER runs_penalized", cache=cache):
             changes.append("Penalties.suspension_matches")
-        if _add_column_if_missing(cursor, "Penalties", "currency", "VARCHAR(10) NOT NULL DEFAULT 'PKR' AFTER fine_amount"):
+        if _add_column_if_missing(cursor, "Penalties", "currency", "VARCHAR(10) NOT NULL DEFAULT 'PKR' AFTER fine_amount", cache=cache):
             changes.append("Penalties.currency")
-        if _add_column_if_missing(cursor, "Penalties", "suspension_start_date", "DATE NULL AFTER suspension_matches"):
+        if _add_column_if_missing(cursor, "Penalties", "suspension_start_date", "DATE NULL AFTER suspension_matches", cache=cache):
             changes.append("Penalties.suspension_start_date")
-        if _add_column_if_missing(cursor, "Penalties", "suspension_end_date", "DATE NULL AFTER suspension_start_date"):
+        if _add_column_if_missing(cursor, "Penalties", "suspension_end_date", "DATE NULL AFTER suspension_start_date", cache=cache):
             changes.append("Penalties.suspension_end_date")
-        if _add_column_if_missing(cursor, "Penalties", "run_penalty_innings_id", "INT UNSIGNED NULL AFTER suspension_end_date"):
+        if _add_column_if_missing(cursor, "Penalties", "run_penalty_innings_id", "INT UNSIGNED NULL AFTER suspension_end_date", cache=cache):
             changes.append("Penalties.run_penalty_innings_id")
 
-        if not _constraint_exists(cursor, "Penalties", "fk_penalty_team"):
+        if not _constraint_exists(cursor, "Penalties", "fk_penalty_team", cache=cache):
             cursor.execute(
                 "ALTER TABLE Penalties ADD CONSTRAINT fk_penalty_team "
                 "FOREIGN KEY (team_id) REFERENCES Teams(team_id) ON DELETE RESTRICT ON UPDATE CASCADE"
             )
             changes.append("Penalties.fk_penalty_team")
-        if not _constraint_exists(cursor, "Penalties", "fk_penalty_innings"):
+        if not _constraint_exists(cursor, "Penalties", "fk_penalty_innings", cache=cache):
             cursor.execute(
                 "ALTER TABLE Penalties ADD CONSTRAINT fk_penalty_innings "
                 "FOREIGN KEY (run_penalty_innings_id) REFERENCES Innings(innings_id) ON DELETE SET NULL ON UPDATE CASCADE"
@@ -256,11 +346,11 @@ def apply_migrations(verbose=False):
         # ------------------------------------------------------------------
         # 6. Awards match_id & description (Item 24)
         # ------------------------------------------------------------------
-        if _add_column_if_missing(cursor, "Awards", "match_id", "INT UNSIGNED NULL AFTER season_id"):
+        if _add_column_if_missing(cursor, "Awards", "match_id", "INT UNSIGNED NULL AFTER season_id", cache=cache):
             changes.append("Awards.match_id")
-        if _add_column_if_missing(cursor, "Awards", "description", "VARCHAR(500) NULL AFTER awarded_on"):
+        if _add_column_if_missing(cursor, "Awards", "description", "VARCHAR(500) NULL AFTER awarded_on", cache=cache):
             changes.append("Awards.description")
-        if not _constraint_exists(cursor, "Awards", "fk_award_match"):
+        if not _constraint_exists(cursor, "Awards", "fk_award_match", cache=cache):
             cursor.execute(
                 "ALTER TABLE Awards ADD CONSTRAINT fk_award_match "
                 "FOREIGN KEY (match_id) REFERENCES Matches(match_id) ON DELETE SET NULL ON UPDATE CASCADE"
@@ -270,20 +360,20 @@ def apply_migrations(verbose=False):
         # ------------------------------------------------------------------
         # 7. Standings draws, group rankings, tied-rank support & exact CHECK (Items 33, 43, 44)
         # ------------------------------------------------------------------
-        if _add_column_if_missing(cursor, "Standings", "draws", "INT UNSIGNED NOT NULL DEFAULT 0 AFTER ties"):
+        if _add_column_if_missing(cursor, "Standings", "draws", "INT UNSIGNED NOT NULL DEFAULT 0 AFTER ties", cache=cache):
             changes.append("Standings.draws")
-        if _add_column_if_missing(cursor, "Standings", "group_name", "VARCHAR(30) NULL AFTER team_id"):
+        if _add_column_if_missing(cursor, "Standings", "group_name", "VARCHAR(30) NULL AFTER team_id", cache=cache):
             changes.append("Standings.group_name")
             cursor.execute(
                 "UPDATE Standings st "
                 "JOIN TeamRegistrations tr ON tr.season_id = st.season_id AND tr.team_id = st.team_id "
                 "SET st.group_name = tr.group_name WHERE st.group_name IS NULL"
             )
-        if _add_column_if_missing(cursor, "Standings", "group_rank", "INT UNSIGNED NULL AFTER rank_position"):
+        if _add_column_if_missing(cursor, "Standings", "group_rank", "INT UNSIGNED NULL AFTER rank_position", cache=cache):
             changes.append("Standings.group_rank")
 
         # Drop uq_standing_season_rank so genuinely tied teams can share the same rank_position (Item 44)
-        if _index_exists(cursor, "Standings", "uq_standing_season_rank"):
+        if _index_exists(cursor, "Standings", "uq_standing_season_rank", cache=cache):
             cursor.execute("ALTER TABLE Standings DROP INDEX uq_standing_season_rank")
             changes.append("DROP Standings.uq_standing_season_rank (allow tied ranks)")
 
@@ -292,7 +382,7 @@ def apply_migrations(verbose=False):
             "SELECT COUNT(*) FROM Standings WHERE matches_played <> (wins + losses + ties + draws + no_results)"
         )
         if cursor.fetchone()[0] == 0:
-            if _constraint_exists(cursor, "Standings", "chk_standing_totals"):
+            if _constraint_exists(cursor, "Standings", "chk_standing_totals", cache=cache):
                 cursor.execute("ALTER TABLE Standings DROP CHECK chk_standing_totals")
             cursor.execute(
                 "ALTER TABLE Standings ADD CONSTRAINT chk_standing_totals "
@@ -302,21 +392,22 @@ def apply_migrations(verbose=False):
         # ------------------------------------------------------------------
         # 8. Supporting metadata columns across remaining entities (no discarded UI inputs)
         # ------------------------------------------------------------------
-        _add_column_if_missing(cursor, "Tournaments", "host_country", "VARCHAR(60) NULL AFTER tournament_name")
-        _add_column_if_missing(cursor, "Tournaments", "description", "VARCHAR(500) NULL AFTER status")
-        _add_column_if_missing(cursor, "Tournaments", "is_archived", "BOOLEAN NOT NULL DEFAULT FALSE AFTER description")
+        _add_column_if_missing(cursor, "Tournaments", "host_country", "VARCHAR(60) NULL AFTER tournament_name", cache=cache)
+        _add_column_if_missing(cursor, "Tournaments", "description", "VARCHAR(500) NULL AFTER status", cache=cache)
+        _add_column_if_missing(cursor, "Tournaments", "is_archived", "BOOLEAN NOT NULL DEFAULT FALSE AFTER description", cache=cache)
 
-        _add_column_if_missing(cursor, "Seasons", "is_archived", "BOOLEAN NOT NULL DEFAULT FALSE AFTER status")
+        _add_column_if_missing(cursor, "Seasons", "is_archived", "BOOLEAN NOT NULL DEFAULT FALSE AFTER status", cache=cache)
 
-        _add_column_if_missing(cursor, "Venues", "is_active", "BOOLEAN NOT NULL DEFAULT TRUE AFTER pitch_type")
-        _add_column_if_missing(cursor, "Venues", "description", "VARCHAR(500) NULL AFTER is_active")
+        _add_column_if_missing(cursor, "Venues", "is_active", "BOOLEAN NOT NULL DEFAULT TRUE AFTER pitch_type", cache=cache)
+        _add_column_if_missing(cursor, "Venues", "description", "VARCHAR(500) NULL AFTER is_active", cache=cache)
         # Item 43: Unconditional candidate key on Venues even when city IS NULL
         if _add_column_if_missing(
             cursor, "Venues", "city_norm",
             "VARCHAR(60) GENERATED ALWAYS AS (COALESCE(LOWER(TRIM(city)), '')) VIRTUAL AFTER city",
+            cache=cache,
         ):
             changes.append("Venues.city_norm")
-        if not _index_exists(cursor, "Venues", "uq_venue_name_city_norm"):
+        if not _index_exists(cursor, "Venues", "uq_venue_name_city_norm", cache=cache):
             cursor.execute(
                 "SELECT COUNT(*) FROM ("
                 "  SELECT LOWER(TRIM(venue_name)) vn, COALESCE(LOWER(TRIM(city)), '') ct "
@@ -327,30 +418,30 @@ def apply_migrations(verbose=False):
                 cursor.execute("ALTER TABLE Venues ADD UNIQUE KEY uq_venue_name_city_norm (venue_name, city_norm)")
                 changes.append("Venues.uq_venue_name_city_norm")
 
-        _add_column_if_missing(cursor, "Teams", "home_venue_id", "INT UNSIGNED NULL AFTER city")
-        _add_column_if_missing(cursor, "Teams", "description", "VARCHAR(500) NULL AFTER founded_year")
+        _add_column_if_missing(cursor, "Teams", "home_venue_id", "INT UNSIGNED NULL AFTER city", cache=cache)
+        _add_column_if_missing(cursor, "Teams", "description", "VARCHAR(500) NULL AFTER founded_year", cache=cache)
 
-        _add_column_if_missing(cursor, "Players", "is_overseas", "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_active")
-        _add_column_if_missing(cursor, "Players", "availability_status", "VARCHAR(20) NOT NULL DEFAULT 'Active' AFTER is_overseas")
+        _add_column_if_missing(cursor, "Players", "is_overseas", "BOOLEAN NOT NULL DEFAULT FALSE AFTER is_active", cache=cache)
+        _add_column_if_missing(cursor, "Players", "availability_status", "VARCHAR(20) NOT NULL DEFAULT 'Active' AFTER is_overseas", cache=cache)
 
-        _add_column_if_missing(cursor, "Coaches", "nationality", "VARCHAR(50) NULL AFTER coach_role")
-        _add_column_if_missing(cursor, "Coaches", "date_of_birth", "DATE NULL AFTER nationality")
-        _add_column_if_missing(cursor, "Coaches", "email", "VARCHAR(254) NULL AFTER hired_on")
-        _add_column_if_missing(cursor, "Coaches", "phone", "VARCHAR(30) NULL AFTER email")
-        _add_column_if_missing(cursor, "Coaches", "is_active", "BOOLEAN NOT NULL DEFAULT TRUE AFTER phone")
+        _add_column_if_missing(cursor, "Coaches", "nationality", "VARCHAR(50) NULL AFTER coach_role", cache=cache)
+        _add_column_if_missing(cursor, "Coaches", "date_of_birth", "DATE NULL AFTER nationality", cache=cache)
+        _add_column_if_missing(cursor, "Coaches", "email", "VARCHAR(254) NULL AFTER hired_on", cache=cache)
+        _add_column_if_missing(cursor, "Coaches", "phone", "VARCHAR(30) NULL AFTER email", cache=cache)
+        _add_column_if_missing(cursor, "Coaches", "is_active", "BOOLEAN NOT NULL DEFAULT TRUE AFTER phone", cache=cache)
 
-        _add_column_if_missing(cursor, "PlayerContracts", "contract_type", "VARCHAR(30) NOT NULL DEFAULT 'Seasonal' AFTER team_id")
-        _add_column_if_missing(cursor, "PlayerContracts", "status", "VARCHAR(20) NOT NULL DEFAULT 'Active' AFTER salary")
+        _add_column_if_missing(cursor, "PlayerContracts", "contract_type", "VARCHAR(30) NOT NULL DEFAULT 'Seasonal' AFTER team_id", cache=cache)
+        _add_column_if_missing(cursor, "PlayerContracts", "status", "VARCHAR(20) NOT NULL DEFAULT 'Active' AFTER salary", cache=cache)
 
         # Avoid exclusive metadata lock on Users if an external GUI holds a read transaction;
         # official profile fields live in OfficialProfiles below.
         try:
-            _add_column_if_missing(cursor, "Users", "full_name", "VARCHAR(100) NULL AFTER username")
-            _add_column_if_missing(cursor, "Users", "phone", "VARCHAR(30) NULL AFTER email")
+            _add_column_if_missing(cursor, "Users", "full_name", "VARCHAR(100) NULL AFTER username", cache=cache)
+            _add_column_if_missing(cursor, "Users", "phone", "VARCHAR(30) NULL AFTER email", cache=cache)
         except Exception:
             pass
 
-        if not _table_exists(cursor, "OfficialProfiles"):
+        if not _table_exists(cursor, "OfficialProfiles", cache=cache):
             cursor.execute(
                 """
                 CREATE TABLE OfficialProfiles (
@@ -364,13 +455,13 @@ def apply_migrations(verbose=False):
                 """
             )
             changes.append("TABLE OfficialProfiles")
-        if _add_column_if_missing(cursor, "OfficialProfiles", "experience_years", "TINYINT UNSIGNED NULL AFTER date_of_birth"):
+        elif _add_column_if_missing(cursor, "OfficialProfiles", "experience_years", "TINYINT UNSIGNED NULL AFTER date_of_birth", cache=cache):
             changes.append("OfficialProfiles.experience_years")
 
         # ------------------------------------------------------------------
         # 9. InningsPlayerStats table (Items 21 & 22: per-innings batting/bowling + maidens/wides/no-balls/dismissal)
         # ------------------------------------------------------------------
-        if not _table_exists(cursor, "InningsPlayerStats"):
+        if not _table_exists(cursor, "InningsPlayerStats", cache=cache):
             cursor.execute(
                 """
                 CREATE TABLE InningsPlayerStats (
@@ -406,7 +497,7 @@ def apply_migrations(verbose=False):
         # ------------------------------------------------------------------
         # 10. TournamentRules table (Items 33, 36, 40)
         # ------------------------------------------------------------------
-        if not _table_exists(cursor, "TournamentRules"):
+        if not _table_exists(cursor, "TournamentRules", cache=cache):
             cursor.execute(
                 """
                 CREATE TABLE TournamentRules (
@@ -431,7 +522,7 @@ def apply_migrations(verbose=False):
         # ------------------------------------------------------------------
         # 11. AuditLog table for corrections, mode switches & disciplinary history (Items 29, 41, 43)
         # ------------------------------------------------------------------
-        if not _table_exists(cursor, "AuditLog"):
+        if not _table_exists(cursor, "AuditLog", cache=cache):
             cursor.execute(
                 """
                 CREATE TABLE AuditLog (
@@ -453,18 +544,18 @@ def apply_migrations(verbose=False):
         # ------------------------------------------------------------------
         # 12. Protect historical match & squad records from parent CASCADE deletion (Item 43)
         # ------------------------------------------------------------------
-        _ensure_fk_restrict(cursor, "Seasons", "fk_seasons_tournament", "tournament_id", "Tournaments", "tournament_id", changes)
-        _ensure_fk_restrict(cursor, "Matches", "fk_match_season", "season_id", "Seasons", "season_id", changes)
-        _ensure_fk_restrict(cursor, "TeamRegistrations", "fk_registration_season", "season_id", "Seasons", "season_id", changes)
-        _ensure_fk_restrict(cursor, "TeamRegistrations", "fk_registration_team", "team_id", "Teams", "team_id", changes)
-        _ensure_fk_restrict(cursor, "PlayerContracts", "fk_contract_player", "player_id", "Players", "player_id", changes)
-        _ensure_fk_restrict(cursor, "PlayerContracts", "fk_contract_team", "team_id", "Teams", "team_id", changes)
-        _ensure_fk_restrict(cursor, "Coaches", "fk_coach_team", "team_id", "Teams", "team_id", changes)
+        _ensure_fk_restrict(cursor, "Seasons", "fk_seasons_tournament", "tournament_id", "Tournaments", "tournament_id", changes, cache=cache)
+        _ensure_fk_restrict(cursor, "Matches", "fk_match_season", "season_id", "Seasons", "season_id", changes, cache=cache)
+        _ensure_fk_restrict(cursor, "TeamRegistrations", "fk_registration_season", "season_id", "Seasons", "season_id", changes, cache=cache)
+        _ensure_fk_restrict(cursor, "TeamRegistrations", "fk_registration_team", "team_id", "Teams", "team_id", changes, cache=cache)
+        _ensure_fk_restrict(cursor, "PlayerContracts", "fk_contract_player", "player_id", "Players", "player_id", changes, cache=cache)
+        _ensure_fk_restrict(cursor, "PlayerContracts", "fk_contract_team", "team_id", "Teams", "team_id", changes, cache=cache)
+        _ensure_fk_restrict(cursor, "Coaches", "fk_coach_team", "team_id", "Teams", "team_id", changes, cache=cache)
 
         # ------------------------------------------------------------------
         # 13. Unique wicket per delivery & active fixture business key (Items 03, 39, 43)
         # ------------------------------------------------------------------
-        if not _index_exists(cursor, "Wickets", "uq_wicket_delivery"):
+        if not _index_exists(cursor, "Wickets", "uq_wicket_delivery", cache=cache):
             cursor.execute(
                 "SELECT COUNT(*) FROM ("
                 "  SELECT delivery_id FROM Wickets GROUP BY delivery_id HAVING COUNT(*) > 1"
@@ -482,9 +573,10 @@ def apply_migrations(verbose=False):
             "       ELSE CONCAT(season_id, ':', LEAST(home_team_id, away_team_id), ':', GREATEST(home_team_id, away_team_id), ':', DATE_FORMAT(match_date, '%Y-%m-%d %H:%i:%s')) "
             "  END"
             ") VIRTUAL AFTER is_archived",
+            cache=cache,
         ):
             changes.append("Matches.active_pair_key")
-        if not _index_exists(cursor, "Matches", "uq_matches_active_fixture"):
+        if not _index_exists(cursor, "Matches", "uq_matches_active_fixture", cache=cache):
             cursor.execute(
                 "SELECT COUNT(*) FROM ("
                 "  SELECT active_pair_key FROM Matches WHERE active_pair_key IS NOT NULL "
@@ -543,17 +635,42 @@ def apply_migrations(verbose=False):
         )
         changes.append("Views refreshed")
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS SchemaMeta (
+              meta_key VARCHAR(64) NOT NULL,
+              meta_value VARCHAR(128) NOT NULL,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              PRIMARY KEY (meta_key)
+            ) ENGINE=InnoDB
+            """
+        )
+        cursor.execute(
+            "INSERT INTO SchemaMeta (meta_key, meta_value) VALUES ('migration_version', %s) "
+            "ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value)",
+            (_SCHEMA_VERSION,),
+        )
+
         conn.commit()
         _MIGRATIONS_APPLIED = True
         if verbose:
             print("Migration applied successfully. Updates:", ", ".join(changes))
         return changes
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
-        cursor.close()
-        conn.close()
+        try:
+            cursor.close()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _install_triggers(cursor):
